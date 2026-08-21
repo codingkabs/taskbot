@@ -262,10 +262,28 @@ async def test_add_daily_via_conversation():
 
     name_update = FakeUpdate("owner", "Meditate")
     state = await bot.add_name(name_update, ctx)
-    assert state == bot.ConversationHandler.END
+    assert state == bot.ADD_MORE, "should offer to add another instead of ending"
 
     rows = bot.get_today_daily()
     assert any(name == "Meditate" for _, name, _ in rows), "daily task should be added"
+
+
+async def test_add_another_loops_back_to_choose():
+    fresh()
+    ctx = FakeContext()
+    cb_update = FakeCbUpdate("addagain|yes")
+    state = await bot.add_more(cb_update, ctx)
+    assert state == bot.ADD_CHOOSE
+    labels = [btn.text for row in cb_update.callback_query.message.reply_markup.inline_keyboard for btn in row]
+    assert any("Daily" in l for l in labels)
+
+
+async def test_add_done_ends_conversation():
+    fresh()
+    ctx = FakeContext()
+    cb_update = FakeCbUpdate("addagain|no")
+    state = await bot.add_more(cb_update, ctx)
+    assert state == bot.ConversationHandler.END
 
 
 async def test_add_todo_via_conversation():
@@ -295,7 +313,8 @@ async def test_delete_daily_keeps_history():
     await bot.del_choose_item(item_update, ctx)
 
     confirm_update = FakeCbUpdate(f"delconfirm|daily|{tid}|yes")
-    await bot.del_confirm(confirm_update, ctx)
+    state = await bot.del_confirm(confirm_update, ctx)
+    assert state == bot.DEL_MORE, "should offer to delete another instead of ending"
 
     assert bot.get_today_daily() == [], "deactivated task should drop off today's list"
     conn = bot.db()
@@ -322,6 +341,22 @@ async def test_delete_confirm_no_keeps_item():
     confirm_update = FakeCbUpdate(f"delconfirm|todo|{tid}|no")
     await bot.del_confirm(confirm_update, ctx)
     assert len(bot.get_open_todos()) == 1, "cancelling delete must keep the item"
+
+
+async def test_delete_another_loops_back_to_type_choice():
+    fresh()
+    ctx = FakeContext()
+    cb_update = FakeCbUpdate("delagain|yes")
+    state = await bot.del_more(cb_update, ctx)
+    assert state == bot.DEL_TYPE
+
+
+async def test_delete_done_ends_conversation():
+    fresh()
+    ctx = FakeContext()
+    cb_update = FakeCbUpdate("delagain|no")
+    state = await bot.del_more(cb_update, ctx)
+    assert state == bot.ConversationHandler.END
 
 
 async def test_startup_catchup_backfills():
@@ -437,6 +472,16 @@ async def test_recap_job_reports_progress_and_streak():
     assert "Read" in text  # the missed one is named
     assert "Renew passport" in text
     assert "Streak: 0 day" in text  # not a full day, so today doesn't count yet
+
+
+async def test_recap_job_quiet_day_skips_zero_over_zero():
+    fresh()
+    ctx = FakeContext()
+    await bot.recap_job(ctx)
+    assert len(ctx.bot.sent) == 1
+    text = ctx.bot.sent[0].text
+    assert "0/0" not in text
+    assert "Quiet day" in text
 
 
 async def test_recap_job_full_day_counts_toward_streak():

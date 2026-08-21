@@ -44,8 +44,8 @@ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 TASK_HOURS = [9, 12, 15, 18, 21]  # 9am, 12pm, 3pm, 6pm, 9pm
 RECAP_HOUR = 22  # 10pm day recap + streak update, after the last reminder
 
-ADD_CHOOSE, ADD_NAME = range(2)
-DEL_TYPE, DEL_ITEM = range(2)
+ADD_CHOOSE, ADD_NAME, ADD_MORE = range(3)
+DEL_TYPE, DEL_ITEM, DEL_MORE = range(3)
 
 # None when OPENAI_API_KEY isn't set — voice add just stays disabled.
 client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
@@ -306,7 +306,11 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"👋 TaskBot is running.\nYour chat id: {update.effective_chat.id}")
+    await update.message.reply_text(
+        f"👋 TaskBot is running.\nYour chat id: {update.effective_chat.id}\n\n"
+        "Get started with /add, or just send me a voice note describing your tasks. "
+        "/help for everything else."
+    )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -317,6 +321,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/history — last 7 days\n"
         "/add — add a daily task or to-do\n"
         "/delete — remove a daily task or to-do\n"
+        "/cancel — exit out of /add or /delete early\n"
         "🎙️ Send a voice note — I'll transcribe it and pull out tasks for you to confirm\n"
     )
     await update.message.reply_text(text, parse_mode="HTML")
@@ -385,12 +390,15 @@ async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # /add conversation
 # ---------------------------------------------------------------------------
 
-async def add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    kb = InlineKeyboardMarkup(
+def add_choice_keyboard():
+    return InlineKeyboardMarkup(
         [[InlineKeyboardButton("📅 Daily task", callback_data="add|daily"),
           InlineKeyboardButton("📝 To-do", callback_data="add|todo")]]
     )
-    await update.message.reply_text("What do you want to add?", reply_markup=kb)
+
+
+async def add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("What do you want to add?", reply_markup=add_choice_keyboard())
     return ADD_CHOOSE
 
 
@@ -414,8 +422,23 @@ async def add_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
         add_daily_task(name)
     else:
         add_todo(name)
-    await update.message.reply_text(f'✅ Added "{name}".')
-    return ConversationHandler.END
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("➕ Add another", callback_data="addagain|yes"),
+          InlineKeyboardButton("✅ Done", callback_data="addagain|no")]]
+    )
+    await update.message.reply_text(f'✅ Added "{name}". Add another?', reply_markup=kb)
+    return ADD_MORE
+
+
+async def add_more(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, choice = query.data.split("|")
+    if choice == "no":
+        await query.edit_message_text("All set! Use /today anytime to see your list.")
+        return ConversationHandler.END
+    await query.edit_message_text("What do you want to add?", reply_markup=add_choice_keyboard())
+    return ADD_CHOOSE
 
 
 add_conv = ConversationHandler(
@@ -423,6 +446,7 @@ add_conv = ConversationHandler(
     states={
         ADD_CHOOSE: [CallbackQueryHandler(add_choose, pattern=r"^add\|")],
         ADD_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_name)],
+        ADD_MORE: [CallbackQueryHandler(add_more, pattern=r"^addagain\|")],
     },
     fallbacks=[CommandHandler("cancel", cancel_cmd)],
 )
@@ -432,12 +456,15 @@ add_conv = ConversationHandler(
 # /delete conversation
 # ---------------------------------------------------------------------------
 
-async def del_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    kb = InlineKeyboardMarkup(
+def del_type_keyboard():
+    return InlineKeyboardMarkup(
         [[InlineKeyboardButton("📅 Daily task", callback_data="del|daily"),
           InlineKeyboardButton("📝 To-do", callback_data="del|todo")]]
     )
-    await update.message.reply_text("Delete which kind of item?", reply_markup=kb)
+
+
+async def del_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Delete which kind of item?", reply_markup=del_type_keyboard())
     return DEL_TYPE
 
 
@@ -480,10 +507,26 @@ async def del_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
             delete_daily_task(int(id_str))
         else:
             delete_todo(int(id_str))
-        await query.edit_message_text("🗑️ Deleted.")
+        result_text = "🗑️ Deleted."
     else:
-        await query.edit_message_text("👍 Cancelled — nothing deleted.")
-    return ConversationHandler.END
+        result_text = "👍 Cancelled — nothing deleted."
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🗑️ Delete another", callback_data="delagain|yes"),
+          InlineKeyboardButton("✅ Done", callback_data="delagain|no")]]
+    )
+    await query.edit_message_text(f"{result_text}\n\nDelete something else?", reply_markup=kb)
+    return DEL_MORE
+
+
+async def del_more(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, choice = query.data.split("|")
+    if choice == "no":
+        await query.edit_message_text("All set!")
+        return ConversationHandler.END
+    await query.edit_message_text("Delete which kind of item?", reply_markup=del_type_keyboard())
+    return DEL_TYPE
 
 
 del_conv = ConversationHandler(
@@ -494,6 +537,7 @@ del_conv = ConversationHandler(
             CallbackQueryHandler(del_choose_item, pattern=r"^delitem\|"),
             CallbackQueryHandler(del_confirm, pattern=r"^delconfirm\|"),
         ],
+        DEL_MORE: [CallbackQueryHandler(del_more, pattern=r"^delagain\|")],
     },
     fallbacks=[CommandHandler("cancel", cancel_cmd)],
 )
@@ -586,6 +630,13 @@ async def recap_job(context: ContextTypes.DEFAULT_TYPE):
     done_count = sum(1 for _, status in daily_rows if status == "done")
     total = len(daily_rows)
     missed = [name for name, status in daily_rows if status != "done"]
+
+    if total == 0 and not done_todos:
+        await context.bot.send_message(
+            CHAT_ID, "🌙 Quiet day — nothing completed. Your list carries over to tomorrow."
+        )
+        return
+
     streak = daily_streak() + (1 if total and done_count == total else 0)
 
     lines = ["🌙 <b>Day recap</b>", f"Daily tasks: {done_count}/{total} done"]
