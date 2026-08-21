@@ -1,0 +1,11 @@
+# Secrets — never commit your bot token
+.env
+
+# The task database — lives on the host's persistent disk, not in git
+*.db
+
+# Python noise
+__pycache__/
+*.pyc
+.venv/
+venv/

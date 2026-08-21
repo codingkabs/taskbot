@@ -1,0 +1,336 @@
+import os
+import tempfile
+
+os.environ.setdefault("TELEGRAM_TOKEN", "123:TEST")
+os.environ["TASKBOT_DB"] = os.path.join(tempfile.gettempdir(), "taskbot_test.db")
+
+import asyncio  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
+
+import bot  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+class FakeMessage:
+    def __init__(self, chat_id, text, reply_markup=None):
+        self.chat_id = chat_id
+        self.text = text
+        self.reply_markup = reply_markup
+
+
+class FakeBot:
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, chat_id, text, reply_markup=None, parse_mode=None):
+        msg = FakeMessage(chat_id, text, reply_markup)
+        self.sent.append(msg)
+        return msg
+
+
+class FakeContext:
+    def __init__(self, fake_bot=None):
+        self.bot = fake_bot or FakeBot()
+        self.args = []
+        self.user_data = {}
+
+
+class FakeChat:
+    def __init__(self, chat_id):
+        self.id = chat_id
+
+
+class FakeCmdMessage:
+    def __init__(self, chat_id, text=""):
+        self.chat_id = chat_id
+        self.text = text
+        self.replies = []
+        self.reply_markup = None
+
+    async def reply_text(self, text, reply_markup=None, parse_mode=None):
+        self.replies.append(text)
+        self.reply_markup = reply_markup
+
+
+class FakeUpdate:
+    def __init__(self, chat_id, text=""):
+        self.effective_chat = FakeChat(chat_id)
+        self.message = FakeCmdMessage(chat_id, text)
+
+
+class FakeQuery:
+    def __init__(self, data, message=None):
+        self.data = data
+        self.message = message or FakeMessage("owner", "", None)
+
+    async def answer(self):
+        pass
+
+    async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+        self.message.text = text
+        self.message.reply_markup = reply_markup
+
+    async def edit_message_reply_markup(self, reply_markup=None):
+        self.message.reply_markup = reply_markup
+
+
+class FakeCbUpdate:
+    def __init__(self, data):
+        self.callback_query = FakeQuery(data)
+
+
+def fresh():
+    if os.path.exists(bot.DB_FILE):
+        os.remove(bot.DB_FILE)
+    bot.CHAT_ID = "owner"
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+async def test_generate_today_rows_creates_pending_for_each_active_task():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.add_daily_task("Read")
+    bot.generate_today_rows()
+    rows = bot.get_today_daily()
+    assert len(rows) == 2, "expected 2 daily rows"
+    assert all(status == "pending" for _, _, status in rows), "should start pending"
+
+
+async def test_generate_today_rows_idempotent():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.generate_today_rows()
+    bot.toggle_daily(1)
+    bot.generate_today_rows()  # should not reset the row we just toggled
+    rows = bot.get_today_daily()
+    assert rows[0][2] == "done", "second generate call must not clobber existing rows"
+
+
+async def test_toggle_daily_flips_status():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.generate_today_rows()
+    tid = bot.get_today_daily()[0][0]
+    bot.toggle_daily(tid)
+    assert bot.get_today_daily()[0][2] == "done"
+    bot.toggle_daily(tid)
+    assert bot.get_today_daily()[0][2] == "pending", "toggle must be reversible"
+
+
+async def test_toggle_todo_flips_status():
+    fresh()
+    bot.add_todo("Renew passport")
+    tid = bot.get_open_todos()[0][0]
+    bot.toggle_todo(tid)
+    assert bot.get_open_todos()[0][2] == "done"
+    bot.toggle_todo(tid)
+    assert bot.get_open_todos()[0][2] == "pending"
+
+
+async def test_todo_persists_until_done_across_days():
+    fresh()
+    bot.add_todo("Renew passport")
+    assert len(bot.get_open_todos()) == 1, "pending todo should always show"
+
+
+async def test_daily_cmd_percentage():
+    fresh()
+    bot.add_daily_task("Gym")
+    conn = bot.db()
+    conn.execute("INSERT INTO daily_log VALUES (1, '2026-08-19', 'done', 'x')")
+    conn.execute("INSERT INTO daily_log VALUES (1, '2026-08-20', 'pending', NULL)")
+    conn.commit()
+    conn.close()
+    update = FakeUpdate("owner")
+    await bot.daily_cmd(update, FakeContext())
+    text = update.message.replies[0]
+    assert "50%" in text, f"expected 50% in daily summary, got: {text}"
+    assert "(1/2 days)" in text
+
+
+async def test_history_cmd_shows_past_days():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.add_todo("Renew passport")
+    conn = bot.db()
+    conn.execute("INSERT INTO daily_log VALUES (1, '2026-08-19', 'done', 'x')")
+    conn.execute(
+        "UPDATE todos SET status='done', completed_ts='2026-08-19T10:00:00' WHERE id=1"
+    )
+    conn.commit()
+    conn.close()
+    update = FakeUpdate("owner")
+    await bot.history_cmd(update, FakeContext())
+    text = update.message.replies[0]
+    assert "2026-08-19" in text
+    assert "Gym" in text
+    assert "to-do done" in text
+
+
+async def test_add_daily_via_conversation():
+    fresh()
+    update = FakeUpdate("owner")
+    ctx = FakeContext()
+    state = await bot.add_start(update, ctx)
+    assert state == bot.ADD_CHOOSE
+
+    cb_update = FakeCbUpdate("add|daily")
+    state = await bot.add_choose(cb_update, ctx)
+    assert state == bot.ADD_NAME
+    assert ctx.user_data["add_kind"] == "daily"
+
+    name_update = FakeUpdate("owner", "Meditate")
+    state = await bot.add_name(name_update, ctx)
+    assert state == bot.ConversationHandler.END
+
+    rows = bot.get_today_daily()
+    assert any(name == "Meditate" for _, name, _ in rows), "daily task should be added"
+
+
+async def test_add_todo_via_conversation():
+    fresh()
+    ctx = FakeContext()
+    cb_update = FakeCbUpdate("add|todo")
+    await bot.add_choose(cb_update, ctx)
+    name_update = FakeUpdate("owner", "Book dentist")
+    await bot.add_name(name_update, ctx)
+    todos = bot.get_open_todos()
+    assert any(name == "Book dentist" for _, name, _ in todos)
+
+
+async def test_delete_daily_keeps_history():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.generate_today_rows()
+    tid = bot.get_today_daily()[0][0]
+    bot.toggle_daily(tid)  # mark done today, to prove history survives deletion
+
+    ctx = FakeContext()
+    type_update = FakeCbUpdate("del|daily")
+    state = await bot.del_choose_type(type_update, ctx)
+    assert state == bot.DEL_ITEM
+
+    item_update = FakeCbUpdate(f"delitem|daily|{tid}")
+    await bot.del_choose_item(item_update, ctx)
+
+    confirm_update = FakeCbUpdate(f"delconfirm|daily|{tid}|yes")
+    await bot.del_confirm(confirm_update, ctx)
+
+    assert bot.get_today_daily() == [], "deactivated task should drop off today's list"
+    conn = bot.db()
+    remaining = conn.execute("SELECT status FROM daily_log WHERE task_id=?", (tid,)).fetchall()
+    conn.close()
+    assert remaining == [("done",)], "history row must survive deletion"
+
+
+async def test_delete_todo_removes_it():
+    fresh()
+    bot.add_todo("Renew passport")
+    tid = bot.get_open_todos()[0][0]
+    ctx = FakeContext()
+    confirm_update = FakeCbUpdate(f"delconfirm|todo|{tid}|yes")
+    await bot.del_confirm(confirm_update, ctx)
+    assert bot.get_open_todos() == []
+
+
+async def test_delete_confirm_no_keeps_item():
+    fresh()
+    bot.add_todo("Renew passport")
+    tid = bot.get_open_todos()[0][0]
+    ctx = FakeContext()
+    confirm_update = FakeCbUpdate(f"delconfirm|todo|{tid}|no")
+    await bot.del_confirm(confirm_update, ctx)
+    assert len(bot.get_open_todos()) == 1, "cancelling delete must keep the item"
+
+
+async def test_startup_catchup_backfills():
+    fresh()
+    bot.add_daily_task("Gym")
+    conn = bot.db()
+    before = conn.execute("SELECT * FROM daily_log WHERE day=?", (bot.today(),)).fetchall()
+    conn.close()
+    assert before == [], "no daily_log rows should exist yet"
+
+    await bot.startup_catchup(FakeContext())
+
+    conn = bot.db()
+    after = conn.execute("SELECT status FROM daily_log WHERE day=?", (bot.today(),)).fetchall()
+    conn.close()
+    assert after == [("pending",)], "startup_catchup should backfill today's row"
+
+
+async def test_send_reminder_respects_missing_chat_id():
+    fresh()
+    bot.CHAT_ID = ""
+    ctx = FakeContext()
+    await bot.send_reminder(ctx, "hi")
+    assert ctx.bot.sent == [], "must not send when CHAT_ID unset"
+    bot.CHAT_ID = "owner"
+
+
+async def test_morning_job_sends_keyboard_with_tasks():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.add_todo("Renew passport")
+    ctx = FakeContext()
+    await bot.morning_job(ctx)
+    assert len(ctx.bot.sent) == 1
+    markup = ctx.bot.sent[0].reply_markup
+    labels = [btn.text for row in markup.inline_keyboard for btn in row]
+    assert any("Gym" in l for l in labels)
+    assert any("Renew passport" in l for l in labels)
+
+
+async def test_toggle_button_updates_keyboard():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.generate_today_rows()
+    tid = bot.get_today_daily()[0][0]
+    cb_update = FakeCbUpdate(f"tgl|d|{tid}")
+    await bot.on_button(cb_update, FakeContext())
+    assert bot.get_today_daily()[0][2] == "done"
+    markup = cb_update.callback_query.message.reply_markup
+    labels = [btn.text for row in markup.inline_keyboard for btn in row]
+    assert any(l.startswith("✅ Gym") for l in labels)
+
+
+async def test_noop_button_does_nothing():
+    fresh()
+    cb_update = FakeCbUpdate("noop|0")
+    await bot.on_button(cb_update, FakeContext())  # should not raise
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+def main():
+    tests = [
+        (name, obj)
+        for name, obj in sorted(globals().items())
+        if name.startswith("test_") and asyncio.iscoroutinefunction(obj)
+    ]
+    passed = 0
+    for name, fn in tests:
+        try:
+            asyncio.run(fn())
+            print(f"PASS  {name}")
+            passed += 1
+        except AssertionError as e:
+            print(f"FAIL  {name}: {e}")
+        except Exception as e:  # noqa: BLE001
+            print(f"ERROR {name}: {e!r}")
+    print(f"\n{passed}/{len(tests)} passed")
+    if os.path.exists(bot.DB_FILE):
+        os.remove(bot.DB_FILE)
+    return 0 if passed == len(tests) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
