@@ -306,6 +306,74 @@ async def test_noop_button_does_nothing():
     await bot.on_button(cb_update, FakeContext())  # should not raise
 
 
+def _seed_full_day(task_id, day, status="done"):
+    conn = bot.db()
+    conn.execute("INSERT INTO daily_log VALUES (?, ?, ?, ?)", (task_id, day, status, "x"))
+    conn.commit()
+    conn.close()
+
+
+async def test_daily_streak_counts_consecutive_done_days():
+    fresh()
+    bot.add_daily_task("Gym")
+    yesterday = (datetime.now(bot.TIMEZONE) - timedelta(days=1)).strftime("%Y-%m-%d")
+    two_days_ago = (datetime.now(bot.TIMEZONE) - timedelta(days=2)).strftime("%Y-%m-%d")
+    _seed_full_day(1, yesterday, "done")
+    _seed_full_day(1, two_days_ago, "done")
+    assert bot.daily_streak() == 2
+
+
+async def test_daily_streak_breaks_on_missed_day():
+    fresh()
+    bot.add_daily_task("Gym")
+    yesterday = (datetime.now(bot.TIMEZONE) - timedelta(days=1)).strftime("%Y-%m-%d")
+    three_days_ago = (datetime.now(bot.TIMEZONE) - timedelta(days=3)).strftime("%Y-%m-%d")
+    _seed_full_day(1, yesterday, "done")
+    _seed_full_day(1, three_days_ago, "done")  # gap at two_days_ago breaks the streak
+    assert bot.daily_streak() == 1
+
+
+async def test_daily_cmd_shows_streak():
+    fresh()
+    bot.add_daily_task("Gym")
+    yesterday = (datetime.now(bot.TIMEZONE) - timedelta(days=1)).strftime("%Y-%m-%d")
+    _seed_full_day(1, yesterday, "done")
+    update = FakeUpdate("owner")
+    await bot.daily_cmd(update, FakeContext())
+    assert "Streak (through yesterday): 1 day" in update.message.replies[0]
+
+
+async def test_recap_job_reports_progress_and_streak():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.add_daily_task("Read")
+    bot.add_todo("Renew passport")
+    bot.generate_today_rows()
+    rows = bot.get_today_daily()
+    bot.toggle_daily(rows[0][0])  # only 1 of 2 done today
+    todo_id = bot.get_open_todos()[0][0]
+    bot.toggle_todo(todo_id)
+
+    ctx = FakeContext()
+    await bot.recap_job(ctx)
+    assert len(ctx.bot.sent) == 1
+    text = ctx.bot.sent[0].text
+    assert "1/2 done" in text
+    assert "Read" in text  # the missed one is named
+    assert "Renew passport" in text
+    assert "Streak: 0 day" in text  # not a full day, so today doesn't count yet
+
+
+async def test_recap_job_full_day_counts_toward_streak():
+    fresh()
+    bot.add_daily_task("Gym")
+    bot.generate_today_rows()
+    bot.toggle_daily(1)  # complete the only daily task today
+    ctx = FakeContext()
+    await bot.recap_job(ctx)
+    assert "Streak: 1 day" in ctx.bot.sent[0].text
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------

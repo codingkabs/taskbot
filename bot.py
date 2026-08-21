@@ -4,11 +4,12 @@ reminders (9am, 12pm, 3pm, 6pm, 9pm London time), with two kinds of items:
 
   - Daily tasks: a fixed list you add/delete from. A fresh pending row is
     generated each day; history is kept so /daily can show, per task, what
-    percentage of days it's been completed.
+    percentage of days it's been completed, plus a running streak.
   - To-dos: persistent items that stay on the list (across days) until
     you mark them done.
 
 Every item in a reminder is a tap-to-toggle button, freely reversible.
+A 10pm recap message sums up the day and reports the current streak.
 """
 
 import os
@@ -37,6 +38,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 TASK_HOURS = [9, 12, 15, 18, 21]  # 9am, 12pm, 3pm, 6pm, 9pm
+RECAP_HOUR = 22  # 10pm day recap + streak update, after the last reminder
 
 ADD_CHOOSE, ADD_NAME = range(2)
 DEL_TYPE, DEL_ITEM = range(2)
@@ -170,6 +172,21 @@ def delete_todo(todo_id):
     conn.close()
 
 
+def daily_streak():
+    """Consecutive fully-completed days, ending yesterday (today isn't judged until recap)."""
+    conn = db()
+    cursor = datetime.now(TIMEZONE).date() - timedelta(days=1)
+    streak = 0
+    while True:
+        rows = conn.execute("SELECT status FROM daily_log WHERE day=?", (cursor.strftime("%Y-%m-%d"),)).fetchall()
+        if not rows or any(status != "done" for (status,) in rows):
+            break
+        streak += 1
+        cursor -= timedelta(days=1)
+    conn.close()
+    return streak
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -221,7 +238,12 @@ async def today_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn = db()
     tasks = conn.execute("SELECT id, name FROM daily_tasks WHERE active=1 ORDER BY id").fetchall()
-    lines = ["<b>Daily task history</b>"]
+    streak = daily_streak()
+    lines = [
+        f"🔥 Streak (through yesterday): {streak} day{'s' if streak != 1 else ''}",
+        "",
+        "<b>Daily task history</b>",
+    ]
     if not tasks:
         lines.append("No daily tasks yet — add one with /add.")
     for tid, name in tasks:
@@ -431,6 +453,36 @@ async def startup_catchup(context: ContextTypes.DEFAULT_TYPE):
     generate_today_rows()
 
 
+async def recap_job(context: ContextTypes.DEFAULT_TYPE):
+    if not CHAT_ID:
+        return
+    conn = db()
+    d = today()
+    daily_rows = conn.execute(
+        "SELECT dt.name, dl.status FROM daily_log dl "
+        "JOIN daily_tasks dt ON dt.id = dl.task_id WHERE dl.day=? ORDER BY dt.id",
+        (d,),
+    ).fetchall()
+    done_todos = conn.execute(
+        "SELECT name FROM todos WHERE status='done' AND substr(completed_ts, 1, 10)=?", (d,)
+    ).fetchall()
+    conn.close()
+
+    done_count = sum(1 for _, status in daily_rows if status == "done")
+    total = len(daily_rows)
+    missed = [name for name, status in daily_rows if status != "done"]
+    streak = daily_streak() + (1 if total and done_count == total else 0)
+
+    lines = ["🌙 <b>Day recap</b>", f"Daily tasks: {done_count}/{total} done"]
+    if missed:
+        lines.append("Missed: " + ", ".join(missed))
+    if done_todos:
+        lines.append("To-dos done today: " + ", ".join(name for (name,) in done_todos))
+    lines.append(f"🔥 Streak: {streak} day{'s' if streak != 1 else ''}")
+
+    await context.bot.send_message(CHAT_ID, "\n".join(lines), parse_mode="HTML")
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -454,6 +506,7 @@ def main():
     jq.run_daily(morning_job, time=dtime(hour=TASK_HOURS[0], minute=0, tzinfo=TIMEZONE), name=f"slot-{TASK_HOURS[0]}")
     for h in TASK_HOURS[1:]:
         jq.run_daily(reminder_job, time=dtime(hour=h, minute=0, tzinfo=TIMEZONE), name=f"slot-{h}")
+    jq.run_daily(recap_job, time=dtime(hour=RECAP_HOUR, minute=0, tzinfo=TIMEZONE), name="recap")
     jq.run_once(startup_catchup, when=5)
 
     print("Bot running.")
