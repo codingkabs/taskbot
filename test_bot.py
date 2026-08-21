@@ -627,6 +627,13 @@ async def test_on_button_unrecognized_callback_replies_instead_of_silence():
     assert "expired" in cb_update.callback_query.message.text
 
 
+async def test_fallback_text_replies_instead_of_silence():
+    fresh()
+    update = FakeUpdate("owner", "some random stray message")
+    await bot.fallback_text(update, FakeContext())
+    assert "Not sure what to do with that" in update.message.replies[0]
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------

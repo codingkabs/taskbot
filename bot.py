@@ -30,6 +30,7 @@ from telegram.ext import (
     ContextTypes,
     ConversationHandler,
     MessageHandler,
+    PicklePersistence,
     filters,
 )
 
@@ -459,6 +460,8 @@ add_conv = ConversationHandler(
         ADD_MORE: [CallbackQueryHandler(add_more, pattern=r"^addagain\|")],
     },
     fallbacks=[CommandHandler("cancel", cancel_cmd)],
+    persistent=True,
+    name="add_conv",
 )
 
 
@@ -550,6 +553,8 @@ del_conv = ConversationHandler(
         DEL_MORE: [CallbackQueryHandler(del_more, pattern=r"^delagain\|")],
     },
     fallbacks=[CommandHandler("cancel", cancel_cmd)],
+    persistent=True,
+    name="del_conv",
 )
 
 
@@ -601,6 +606,14 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Unrecognized callback — e.g. a stale button tapped after a restart wiped
     # the /add or /delete conversation state. Never leave a tap with no reply.
     await query.edit_message_text("That button's expired — try the command again.")
+
+
+async def fallback_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Catches any text that isn't a command and isn't part of an active /add or
+    /delete conversation, so a stray message never gets silently dropped."""
+    await update.message.reply_text(
+        "Not sure what to do with that — /help for commands, /add to add a task, or send a voice note."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +684,10 @@ def main():
     if not TELEGRAM_TOKEN:
         raise SystemExit("Set TELEGRAM_TOKEN")
 
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    # Same directory as the DB (a Railway volume in production), so an /add or
+    # /delete in progress survives a redeploy instead of getting silently dropped.
+    persistence = PicklePersistence(filepath=str(DB_FILE.parent / "taskbot_conv.pickle"))
+    app = Application.builder().token(TELEGRAM_TOKEN).persistence(persistence).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -682,6 +698,7 @@ def main():
     app.add_handler(del_conv)
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback_text))
 
     jq = app.job_queue
     jq.run_daily(morning_job, time=dtime(hour=TASK_HOURS[0], minute=0, tzinfo=TIMEZONE), name=f"slot-{TASK_HOURS[0]}")
