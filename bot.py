@@ -12,13 +12,16 @@ Every item in a reminder is a tap-to-toggle button, freely reversible.
 A 10pm recap message sums up the day and reports the current streak.
 """
 
+import json
 import os
 import sqlite3
+import tempfile
 from datetime import datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from openai import AsyncOpenAI
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -36,12 +39,26 @@ TIMEZONE = ZoneInfo("Europe/London")
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 
 TASK_HOURS = [9, 12, 15, 18, 21]  # 9am, 12pm, 3pm, 6pm, 9pm
 RECAP_HOUR = 22  # 10pm day recap + streak update, after the last reminder
 
 ADD_CHOOSE, ADD_NAME = range(2)
 DEL_TYPE, DEL_ITEM = range(2)
+
+# None when OPENAI_API_KEY isn't set — voice add just stays disabled.
+client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
+TASK_EXTRACT_PROMPT = (
+    'You extract tasks from a voice-note transcript for a personal task bot. '
+    'Each task name must be SHORT (2-4 words, title case, like a button label) — '
+    'e.g. "go to the gym every single day" becomes "Gym", not the full sentence. '
+    'Classify each as "daily" (a recurring habit) or "todo" (a one-off thing). '
+    'Default to "todo" if unclear. '
+    'Return strict JSON: {"tasks": [{"name": str, "type": "daily"|"todo"}, ...]}. '
+    'If there are no tasks, return {"tasks": []}.'
+)
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +227,80 @@ def build_keyboard():
     return InlineKeyboardMarkup(rows)
 
 
+def build_voice_review_keyboard(items):
+    rows = []
+    for i, item in enumerate(items):
+        tag = "📅" if item["type"] == "daily" else "📝"
+        rows.append([InlineKeyboardButton(f"{tag} {item['name']} (tap to flip)", callback_data=f"vc|flip|{i}")])
+    rows.append(
+        [InlineKeyboardButton("✅ Confirm", callback_data="vc|confirm"),
+         InlineKeyboardButton("🛑 Cancel", callback_data="vc|cancel")]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+# ---------------------------------------------------------------------------
+# Voice add: transcribe -> extract tasks -> review -> confirm
+# ---------------------------------------------------------------------------
+
+async def transcribe(path):
+    with open(path, "rb") as f:
+        resp = await client.audio.transcriptions.create(model="whisper-1", file=f)
+    return resp.text
+
+
+async def extract_tasks(text):
+    resp = await client.chat.completions.create(
+        model="gpt-4o-mini",
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": TASK_EXTRACT_PROMPT},
+            {"role": "user", "content": text},
+        ],
+    )
+    try:
+        raw_items = json.loads(resp.choices[0].message.content).get("tasks", [])
+    except (json.JSONDecodeError, AttributeError):
+        return []
+    items = []
+    for raw in raw_items:
+        name = (raw.get("name") or "").strip()
+        ttype = raw.get("type") if raw.get("type") in ("daily", "todo") else "todo"
+        if name:
+            items.append({"name": name, "type": ttype})
+    return items
+
+
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if client is None:
+        await update.message.reply_text("Voice add isn't set up (missing OPENAI_API_KEY) — use /add instead.")
+        return
+
+    voice = update.message.voice
+    tg_file = await context.bot.get_file(voice.file_id)
+    tmp_path = Path(tempfile.gettempdir()) / f"taskbot_voice_{voice.file_unique_id}.ogg"
+    await tg_file.download_to_drive(tmp_path)
+    try:
+        text = await transcribe(tmp_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    if not text.strip():
+        await update.message.reply_text("Couldn't hear anything in that — try again?")
+        return
+
+    items = await extract_tasks(text)
+    if not items:
+        await update.message.reply_text(f'Heard: "{text}"\n\nNo tasks in that — try rephrasing, or use /add.')
+        return
+
+    context.user_data["voice_pending"] = items
+    await update.message.reply_text(
+        f'🎙️ Heard: "{text}"\n\nTap any to flip Daily/To-do, then Confirm:',
+        reply_markup=build_voice_review_keyboard(items),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -226,6 +317,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/history — last 7 days\n"
         "/add — add a daily task or to-do\n"
         "/delete — remove a daily task or to-do\n"
+        "🎙️ Send a voice note — I'll transcribe it and pull out tasks for you to confirm\n"
     )
     await update.message.reply_text(text, parse_mode="HTML")
 
@@ -429,6 +521,29 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_reply_markup(reply_markup=build_keyboard())
         return
 
+    if kind == "vc":
+        action = parts[1]
+        items = context.user_data.get("voice_pending")
+        if items is None:
+            await query.edit_message_text("This voice review expired — send the voice note again.")
+            return
+        if action == "flip":
+            idx = int(parts[2])
+            items[idx]["type"] = "todo" if items[idx]["type"] == "daily" else "daily"
+            await query.edit_message_reply_markup(reply_markup=build_voice_review_keyboard(items))
+        elif action == "confirm":
+            for item in items:
+                if item["type"] == "daily":
+                    add_daily_task(item["name"])
+                else:
+                    add_todo(item["name"])
+            context.user_data.pop("voice_pending", None)
+            await query.edit_message_text(f"✅ Added {len(items)} task(s).")
+        else:  # cancel
+            context.user_data.pop("voice_pending", None)
+            await query.edit_message_text("👍 Cancelled — nothing added.")
+        return
+
 
 # ---------------------------------------------------------------------------
 # Scheduled jobs
@@ -500,6 +615,7 @@ def main():
     app.add_handler(CommandHandler("history", history_cmd))
     app.add_handler(add_conv)
     app.add_handler(del_conv)
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(CallbackQueryHandler(on_button))
 
     jq = app.job_queue

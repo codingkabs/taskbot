@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 
@@ -21,6 +22,15 @@ class FakeMessage:
         self.reply_markup = reply_markup
 
 
+class FakeFile:
+    def __init__(self, data=b"fake audio bytes"):
+        self._data = data
+
+    async def download_to_drive(self, path):
+        with open(path, "wb") as f:
+            f.write(self._data)
+
+
 class FakeBot:
     def __init__(self):
         self.sent = []
@@ -29,6 +39,69 @@ class FakeBot:
         msg = FakeMessage(chat_id, text, reply_markup)
         self.sent.append(msg)
         return msg
+
+    async def get_file(self, file_id):
+        return FakeFile()
+
+
+class FakeVoice:
+    def __init__(self, file_id="fid1", file_unique_id="fuid1"):
+        self.file_id = file_id
+        self.file_unique_id = file_unique_id
+
+
+class FakeTranscription:
+    def __init__(self, text):
+        self.text = text
+
+
+class FakeAudioAPI:
+    def __init__(self, text):
+        self._text = text
+
+    async def create(self, model=None, file=None):
+        return FakeTranscription(self._text)
+
+
+class FakeChatMessage:
+    def __init__(self, content):
+        self.content = content
+
+
+class FakeChatChoice:
+    def __init__(self, content):
+        self.message = FakeChatMessage(content)
+
+
+class FakeChatResponse:
+    def __init__(self, content):
+        self.choices = [FakeChatChoice(content)]
+
+
+class FakeCompletionsAPI:
+    def __init__(self, content):
+        self._content = content
+
+    async def create(self, **kwargs):
+        return FakeChatResponse(self._content)
+
+
+class FakeAudioNamespace:
+    def __init__(self, text):
+        self.transcriptions = FakeAudioAPI(text)
+
+
+class FakeChatNamespace:
+    def __init__(self, content):
+        self.completions = FakeCompletionsAPI(content)
+
+
+class FakeOpenAIClient:
+    """Stands in for bot.client so tests never make real OpenAI calls."""
+
+    def __init__(self, transcript_text, tasks_json_content):
+        self.audio = FakeAudioNamespace(transcript_text)
+        self.chat = FakeChatNamespace(tasks_json_content)
 
 
 class FakeContext:
@@ -44,9 +117,10 @@ class FakeChat:
 
 
 class FakeCmdMessage:
-    def __init__(self, chat_id, text=""):
+    def __init__(self, chat_id, text="", voice=None):
         self.chat_id = chat_id
         self.text = text
+        self.voice = voice
         self.replies = []
         self.reply_markup = None
 
@@ -56,9 +130,9 @@ class FakeCmdMessage:
 
 
 class FakeUpdate:
-    def __init__(self, chat_id, text=""):
+    def __init__(self, chat_id, text="", voice=None):
         self.effective_chat = FakeChat(chat_id)
-        self.message = FakeCmdMessage(chat_id, text)
+        self.message = FakeCmdMessage(chat_id, text, voice=voice)
 
 
 class FakeQuery:
@@ -86,6 +160,7 @@ def fresh():
     if os.path.exists(bot.DB_FILE):
         os.remove(bot.DB_FILE)
     bot.CHAT_ID = "owner"
+    bot.client = None
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +447,105 @@ async def test_recap_job_full_day_counts_toward_streak():
     ctx = FakeContext()
     await bot.recap_job(ctx)
     assert "Streak: 1 day" in ctx.bot.sent[0].text
+
+
+async def test_extract_tasks_parses_and_defaults_bad_type_to_todo():
+    fresh()
+    bot.client = FakeOpenAIClient(
+        transcript_text="unused here",
+        tasks_json_content=json.dumps(
+            {"tasks": [{"name": "Gym", "type": "daily"}, {"name": "Renew passport", "type": "weird"}]}
+        ),
+    )
+    items = await bot.extract_tasks("go to the gym every day and renew my passport")
+    assert items == [
+        {"name": "Gym", "type": "daily"},
+        {"name": "Renew passport", "type": "todo"},
+    ]
+
+
+async def test_extract_tasks_handles_malformed_json():
+    fresh()
+    bot.client = FakeOpenAIClient(transcript_text="unused", tasks_json_content="not json")
+    items = await bot.extract_tasks("blah")
+    assert items == []
+
+
+async def test_on_voice_disabled_without_client():
+    fresh()
+    update = FakeUpdate("owner", voice=FakeVoice())
+    await bot.on_voice(update, FakeContext())
+    assert "isn't set up" in update.message.replies[0]
+
+
+async def test_on_voice_full_flow_builds_review():
+    fresh()
+    bot.client = FakeOpenAIClient(
+        transcript_text="gym daily and renew my passport",
+        tasks_json_content=json.dumps(
+            {"tasks": [{"name": "Gym", "type": "daily"}, {"name": "Renew passport", "type": "todo"}]}
+        ),
+    )
+    update = FakeUpdate("owner", voice=FakeVoice())
+    ctx = FakeContext()
+    await bot.on_voice(update, ctx)
+
+    assert "Heard" in update.message.replies[0]
+    assert ctx.user_data["voice_pending"] == [
+        {"name": "Gym", "type": "daily"},
+        {"name": "Renew passport", "type": "todo"},
+    ]
+    labels = [btn.text for row in update.message.reply_markup.inline_keyboard for btn in row]
+    assert any("Gym" in l for l in labels)
+    assert any("Confirm" in l for l in labels)
+
+
+async def test_on_voice_no_tasks_found():
+    fresh()
+    bot.client = FakeOpenAIClient(transcript_text="just rambling", tasks_json_content='{"tasks": []}')
+    update = FakeUpdate("owner", voice=FakeVoice())
+    await bot.on_voice(update, FakeContext())
+    assert "No tasks" in update.message.replies[0]
+
+
+async def test_voice_review_flip_toggles_type():
+    fresh()
+    ctx = FakeContext()
+    ctx.user_data["voice_pending"] = [{"name": "Gym", "type": "daily"}]
+    cb_update = FakeCbUpdate("vc|flip|0")
+    await bot.on_button(cb_update, ctx)
+    assert ctx.user_data["voice_pending"][0]["type"] == "todo"
+
+
+async def test_voice_review_confirm_adds_tasks():
+    fresh()
+    ctx = FakeContext()
+    ctx.user_data["voice_pending"] = [
+        {"name": "Gym", "type": "daily"},
+        {"name": "Renew passport", "type": "todo"},
+    ]
+    cb_update = FakeCbUpdate("vc|confirm")
+    await bot.on_button(cb_update, ctx)
+    assert "voice_pending" not in ctx.user_data
+    assert any(name == "Gym" for _, name, _ in bot.get_today_daily())
+    assert any(name == "Renew passport" for _, name, _ in bot.get_open_todos())
+
+
+async def test_voice_review_cancel_discards():
+    fresh()
+    ctx = FakeContext()
+    ctx.user_data["voice_pending"] = [{"name": "Gym", "type": "daily"}]
+    cb_update = FakeCbUpdate("vc|cancel")
+    await bot.on_button(cb_update, ctx)
+    assert "voice_pending" not in ctx.user_data
+    assert bot.get_today_daily() == []
+
+
+async def test_voice_review_expired_state_handled():
+    fresh()
+    cb_update = FakeCbUpdate("vc|confirm")
+    await bot.on_button(cb_update, FakeContext())  # no voice_pending set — should not raise
+    assert "expired" in cb_update.callback_query.message.text
 
 
 # ---------------------------------------------------------------------------
