@@ -277,11 +277,15 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     voice = update.message.voice
-    tg_file = await context.bot.get_file(voice.file_id)
     tmp_path = Path(tempfile.gettempdir()) / f"taskbot_voice_{voice.file_unique_id}.ogg"
-    await tg_file.download_to_drive(tmp_path)
     try:
+        tg_file = await context.bot.get_file(voice.file_id)
+        await tg_file.download_to_drive(tmp_path)
         text = await transcribe(tmp_path)
+    except Exception as e:  # network/API hiccup — never leave the user without a reply
+        print(f"voice transcribe failed: {e!r}")
+        await update.message.reply_text("Couldn't process that voice note (a network hiccup) — try again, or use /add.")
+        return
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -289,7 +293,13 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Couldn't hear anything in that — try again?")
         return
 
-    items = await extract_tasks(text)
+    try:
+        items = await extract_tasks(text)
+    except Exception as e:
+        print(f"voice extract_tasks failed: {e!r}")
+        await update.message.reply_text(f'Heard: "{text}"\n\nCouldn\'t turn that into tasks — try /add instead.')
+        return
+
     if not items:
         await update.message.reply_text(f'Heard: "{text}"\n\nNo tasks in that — try rephrasing, or use /add.')
         return
@@ -587,6 +597,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("voice_pending", None)
             await query.edit_message_text("👍 Cancelled — nothing added.")
         return
+
+    # Unrecognized callback — e.g. a stale button tapped after a restart wiped
+    # the /add or /delete conversation state. Never leave a tap with no reply.
+    await query.edit_message_text("That button's expired — try the command again.")
 
 
 # ---------------------------------------------------------------------------

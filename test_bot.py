@@ -104,6 +104,13 @@ class FakeOpenAIClient:
         self.chat = FakeChatNamespace(tasks_json_content)
 
 
+class FakeFailingAPI:
+    """Simulates a network/API hiccup — any call raises."""
+
+    async def create(self, **kwargs):
+        raise RuntimeError("simulated API failure")
+
+
 class FakeContext:
     def __init__(self, fake_bot=None):
         self.bot = fake_bot or FakeBot()
@@ -590,6 +597,33 @@ async def test_voice_review_expired_state_handled():
     fresh()
     cb_update = FakeCbUpdate("vc|confirm")
     await bot.on_button(cb_update, FakeContext())  # no voice_pending set — should not raise
+    assert "expired" in cb_update.callback_query.message.text
+
+
+async def test_on_voice_transcribe_failure_replies_with_error():
+    fresh()
+    bot.client = FakeOpenAIClient(transcript_text="unused", tasks_json_content="{}")
+    bot.client.audio.transcriptions = FakeFailingAPI()
+    update = FakeUpdate("owner", voice=FakeVoice())
+    await bot.on_voice(update, FakeContext())
+    assert "Couldn't process that voice note" in update.message.replies[0]
+
+
+async def test_on_voice_extract_failure_replies_with_error():
+    fresh()
+    bot.client = FakeOpenAIClient(transcript_text="gym daily", tasks_json_content="{}")
+    bot.client.chat.completions = FakeFailingAPI()
+    update = FakeUpdate("owner", voice=FakeVoice())
+    await bot.on_voice(update, FakeContext())
+    reply = update.message.replies[0]
+    assert 'Heard: "gym daily"' in reply
+    assert "Couldn't turn that into tasks" in reply
+
+
+async def test_on_button_unrecognized_callback_replies_instead_of_silence():
+    fresh()
+    cb_update = FakeCbUpdate("mystery|123")
+    await bot.on_button(cb_update, FakeContext())
     assert "expired" in cb_update.callback_query.message.text
 
 
